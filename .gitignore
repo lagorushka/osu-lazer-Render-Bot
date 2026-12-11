@@ -1,0 +1,35 @@
+# Секреты и локальные переменные окружения
+.env
+.env.*
+!.env.example
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Рабочие и кэш-папки бота
+work/
+temp/
+skins/
+
+# Локальные базы, настройки пользователей и логи
+beatmap_cache.json
+skins_index.json
+user_settings.json
+dev_config.json
+bot_events.log
+*.log
+
+# Временные и тестовые медиа/архивы
+*.osr
+*.osz
+*.osk
+*.mp4
+*.mkv
+*.wav
+*.bak
+*.part
+*.tmp
