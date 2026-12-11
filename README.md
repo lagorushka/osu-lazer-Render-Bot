@@ -1,22 +1,23 @@
 # osu!lazer Replay Render Bot (Beta)
-Одним словом - вайб-код. От моего участия только промпты Агенту)
-Но я старался сделать его более удобным для себя, надеюсь и вам понравится.
-При этом проект полностью самостоятельный:
- сделал его на **собственном оффлайн-движке рендера**, то есть говоря, я ни от кого не завишу, всё сделано на моей инициативе.
 
----
+In short, it's vibe-coded. My only real contribution here is prompting the agent :)
+Still, I tried to make it comfortable to use for myself, so hopefully you'll like it too.
 
-## О проекте
-Суть проекта, позволить вам рендерить реплеи из `osu!lazer`** в telegram.
-Вдохновение взял с этого бота - https://github.com/Airkek/osubot-telegram
-Он хорошо рендерит osu!stable, но с osu!lazer пока имеются ошибки и бывает падает, вот я и решил навайбкодить себе своего бота.
-При желании можете пользоваться моим, а потом перебежать на того бота. Работает рендер всех 4 модов + возможены стороние рулсеты в игре, не проверял.
-Попробовал сделать шустрый движок для рендеринга, но пока в этом не уверен... У меня лично всё работает, как у вас, не скажу, нужны тесты.
+That said, the project is completely standalone: it runs on my own offline render engine, meaning it doesn't depend on anyone else's services and everything here was built on my own initiative.
 
+## About
 
-## Исходный код
+The point of the project is to let you render osu!lazer replays in Telegram.
+
+Inspired by this bot: https://github.com/Airkek/osubot-telegram
+It renders osu!stable really well, but osu!lazer still has errors and crashes sometimes, so I decided to vibe-code my own bot. Feel free to use mine for now and switch over to that one later if you want.
+
+Rendering works for all 4 gamemodes, and custom rulesets might work too (haven't tested them yet). I tried to make the render engine pretty fast, though I'm not totally sure about it yet... It works fine on my end, can't say how it'll do for everyone else without more testing.
+
+## Source Code
+
 - RenderEngine: https://github.com/lagorushka/osu-render-engine
-## Баги и предложения
 
-Так как проект находится в бета-тесте, любая обратная связь мне поможет!
-**[Issues](../../issues)**.
+## Bugs and Suggestions
+
+Since the project is still in beta, any feedback really helps! Drop it in Issues.
