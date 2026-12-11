@@ -15,7 +15,7 @@
 
 
 ## Исходный код
-- Модифицированный osu!lazer (RenderEngine): https://github.com/lagorushka/osu-render-engine
+- RenderEngine: https://github.com/lagorushka/osu-render-engine
 ## Баги и предложения
 
 Так как проект находится в бета-тесте, любая обратная связь мне поможет!
