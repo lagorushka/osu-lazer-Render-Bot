@@ -24,10 +24,45 @@ class ReplayInfo:
     replay_md5: str
     mods: int = 0
     duration_sec: float | None = None
+    n300: int = 0
+    n100: int = 0
+    n50: int = 0
+    ngeki: int = 0
+    nkatu: int = 0
+    nmiss: int = 0
+    score: int = 0
+    max_combo: int = 0
+    perfect: bool = False
 
     @property
     def mode_name(self) -> str:
         return GAME_MODES.get(self.mode, f"mode_{self.mode}")
+
+    @property
+    def accuracy(self) -> float | None:
+        if self.mode == 0:  # osu!
+            total = self.n300 + self.n100 + self.n50 + self.nmiss
+            if total <= 0:
+                return None
+            return (300 * self.n300 + 100 * self.n100 + 50 * self.n50) / (300 * total) * 100.0
+        if self.mode == 1:  # taiko
+            total = self.n300 + self.n100 + self.nmiss
+            if total <= 0:
+                return None
+            return (self.n300 + 0.5 * self.n100) / total * 100.0
+        if self.mode == 2:  # catch
+            total = self.n300 + self.n100 + self.n50 + self.nkatu + self.nmiss
+            if total <= 0:
+                return None
+            return (self.n300 + self.n100 + self.n50) / total * 100.0
+        if self.mode == 3:  # mania
+            total = self.ngeki + self.n300 + self.nkatu + self.n100 + self.n50 + self.nmiss
+            if total <= 0:
+                return None
+            return (
+                300 * (self.ngeki + self.n300) + 200 * self.nkatu + 100 * self.n100 + 50 * self.n50
+            ) / (300 * total) * 100.0
+        return None
 
 
 def _read_uleb128(data: bytes, offset: int) -> tuple[int, int]:
@@ -72,7 +107,6 @@ def _parse_lzma_replay_duration_sec(lzma_bytes: bytes, mods: int) -> float | Non
         return None
 
     total_ms = 0
-    first_positive_ms: int | None = None
     for frame in text.split(","):
         if not frame:
             continue
@@ -86,8 +120,6 @@ def _parse_lzma_replay_duration_sec(lzma_bytes: bytes, mods: int) -> float | Non
         if dt == -12345:
             continue
         total_ms += dt
-        if first_positive_ms is None and total_ms > 0:
-            first_positive_ms = total_ms
 
     if total_ms <= 0:
         return None
@@ -124,9 +156,16 @@ def parse_osr_header(replay_path: Path | str) -> ReplayInfo:
 
     mods = 0
     duration_sec: float | None = None
+    n300 = n100 = n50 = ngeki = nkatu = nmiss = 0
+    score = 0
+    max_combo = 0
+    perfect = False
     # 6 x uint16 (hits) + uint32 (score) + uint16 (combo) + uint8 (perfect) + uint32 (mods) = 23 байта
     if offset + 23 <= len(data):
-        (mods,) = struct.unpack_from("<I", data, offset + 19)
+        n300, n100, n50, ngeki, nkatu, nmiss, score, max_combo, perf_byte, mods = struct.unpack_from(
+            "<HHHHHHIHBI", data, offset
+        )
+        perfect = bool(perf_byte)
         pos = offset + 23
         try:
             _, pos = _read_osu_string(data, pos)  # life bar graph
@@ -147,4 +186,13 @@ def parse_osr_header(replay_path: Path | str) -> ReplayInfo:
         replay_md5=replay_md5.strip().lower(),
         mods=mods,
         duration_sec=duration_sec,
+        n300=n300,
+        n100=n100,
+        n50=n50,
+        ngeki=ngeki,
+        nkatu=nkatu,
+        nmiss=nmiss,
+        score=score,
+        max_combo=max_combo,
+        perfect=perfect,
     )

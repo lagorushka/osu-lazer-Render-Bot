@@ -165,7 +165,7 @@ def _extract_filename_from_response(resp: aiohttp.ClientResponse, url: str) -> s
 
 
 class SkinRepository:
-    """Хранилище персональных скинов пользователей в D:\\dev\\tg-bot\\skins."""
+    """Хранилище персональных скинов пользователей в папке skins/."""
 
     def __init__(self, skins_dir: Path, work_dir: Path, index_path: Path) -> None:
         self.skins_dir = Path(skins_dir)

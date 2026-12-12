@@ -95,20 +95,10 @@ class UserSettingsStore:
             logs_consent=logs_consent,
         )
 
-    # Псевдоним для обратной совместимости
-    get_audio = get
-
     def _store(self, user_id: int, cfg: UserRenderSettings) -> UserRenderSettings:
         self._users[str(user_id)] = asdict(cfg)
         self._save()
         return cfg
-
-    def adjust_volume(self, user_id: int, channel: str, delta: int) -> UserRenderSettings:
-        if channel not in VOLUME_CHANNELS:
-            raise ValueError(f"Неизвестный канал громкости: {channel}")
-        cur = self.get(user_id)
-        setattr(cur, channel, max(0, min(100, getattr(cur, channel) + delta)))
-        return self._store(user_id, cur)
 
     def set_volume(self, user_id: int, channel: str, value: int) -> UserRenderSettings:
         if channel not in VOLUME_CHANNELS:
@@ -124,11 +114,6 @@ class UserSettingsStore:
         cur.music = defaults.music
         cur.effects = defaults.effects
         cur.hitsounds = defaults.hitsounds
-        return self._store(user_id, cur)
-
-    def adjust_cursor_size(self, user_id: int, delta: float) -> UserRenderSettings:
-        cur = self.get(user_id)
-        cur.cursor_size = max(0.1, min(2.0, round(cur.cursor_size + delta, 2)))
         return self._store(user_id, cur)
 
     def set_cursor_size(self, user_id: int, value: float) -> UserRenderSettings:

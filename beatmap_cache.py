@@ -1,4 +1,4 @@
-"""Загрузка карт osu! (.osz без видео) по MD5-хешу с зеркал и локальный кэш с лимитом 5 ГБ."""
+"""Загрузка карт osu! (.osz) по MD5-хешу с зеркал, веб-данные для карточки и локальный кэш."""
 
 from __future__ import annotations
 
@@ -28,8 +28,20 @@ _MULTISPACE_RE = re.compile(r"\s+")
 @dataclass(slots=True)
 class BeatmapLookupResult:
     beatmapset_id: int
+    beatmap_id: int | None = None
     artist: str = ""
     title: str = ""
+    creator: str = ""
+    version: str = ""
+    cs: float | None = None
+    ar: float | None = None
+    od: float | None = None
+    hp: float | None = None
+    bpm: float | None = None
+    length_sec: float | None = None
+    object_count: int = 0
+    difficulty_rating: float | None = None
+    cover_url: str | None = None
     mirror: str = ""
 
     @property
@@ -132,8 +144,30 @@ def _extract_lookup_from_payload(
     """Универсально извлекает beatmapset_id, artist и title из JSON разных зеркал."""
     md5 = md5.lower()
 
+    def _to_float(val: Any) -> float | None:
+        if val is None or val == "":
+            return None
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            return None
+
+    def _to_int(val: Any) -> int | None:
+        if val is None or val == "":
+            return None
+        try:
+            res = int(val)
+            return res if res > 0 else None
+        except (TypeError, ValueError):
+            return None
+
     def _from_beatmap_obj(obj: dict[str, Any]) -> BeatmapLookupResult | None:
-        bm_set = obj.get("beatmapset") if isinstance(obj.get("beatmapset"), dict) else {}
+        bm_set = (
+            obj.get("beatmapset")
+            if isinstance(obj.get("beatmapset"), dict)
+            else (obj.get("set") if isinstance(obj.get("set"), dict) else {})
+        )
+        bm_entry: dict[str, Any] = obj
         set_id = (
             obj.get("beatmapset_id")
             or bm_set.get("id")
@@ -142,24 +176,28 @@ def _extract_lookup_from_payload(
         )
         # Если объект сам является beatmapset (как в ответе Nerinyan /search)
         if not set_id and isinstance(obj.get("beatmaps"), list):
+            bm_set = obj
             for bm in obj["beatmaps"]:
                 if isinstance(bm, dict) and str(bm.get("checksum", "")).lower() == md5:
+                    bm_entry = bm
                     set_id = bm.get("beatmapset_id") or obj.get("id")
                     break
             if not set_id and obj.get("id"):
                 # Подходит только если список beatmaps пуст или checksum не возвращён
                 if not any(isinstance(b, dict) and b.get("checksum") for b in obj["beatmaps"]):
                     set_id = obj.get("id")
+                    if obj["beatmaps"] and isinstance(obj["beatmaps"][0], dict):
+                        bm_entry = obj["beatmaps"][0]
 
-        if not set_id:
+        set_id_int = _to_int(set_id)
+        if set_id_int is None:
             return None
 
-        try:
-            set_id_int = int(set_id)
-        except (TypeError, ValueError):
-            return None
-        if set_id_int <= 0:
-            return None
+        bm_id_int = _to_int(
+            bm_entry.get("id")
+            if bm_entry is not bm_set
+            else bm_entry.get("beatmap_id")
+        ) or _to_int(obj.get("beatmap_id"))
 
         artist = str(
             bm_set.get("artist")
@@ -173,10 +211,50 @@ def _extract_lookup_from_payload(
             or obj.get("Title")
             or ""
         ).strip()
+        creator = str(
+            bm_set.get("creator")
+            or obj.get("creator")
+            or obj.get("Creator")
+            or ""
+        ).strip()
+        version = str(
+            bm_entry.get("version")
+            or obj.get("version")
+            or obj.get("DiffName")
+            or ""
+        ).strip()
+
+        covers = bm_set.get("covers") if isinstance(bm_set.get("covers"), dict) else {}
+        cover_url = (
+            covers.get("list@2x")
+            or covers.get("card@2x")
+            or covers.get("cover@2x")
+            or covers.get("list")
+            or f"https://assets.ppy.sh/beatmaps/{set_id_int}/covers/list@2x.jpg"
+        )
+
+        obj_count = 0
+        for k in ("count_circles", "count_sliders", "count_spinners"):
+            v = _to_int(bm_entry.get(k))
+            if v:
+                obj_count += v
+
         return BeatmapLookupResult(
             beatmapset_id=set_id_int,
+            beatmap_id=bm_id_int,
             artist=artist,
             title=title,
+            creator=creator,
+            version=version,
+            cs=_to_float(bm_entry.get("cs")),
+            ar=_to_float(bm_entry.get("ar")),
+            od=_to_float(bm_entry.get("accuracy") if bm_entry.get("accuracy") is not None else bm_entry.get("od")),
+            hp=_to_float(bm_entry.get("drain") if bm_entry.get("drain") is not None else bm_entry.get("hp")),
+            bpm=_to_float(bm_entry.get("bpm") if bm_entry.get("bpm") is not None else bm_set.get("bpm")),
+            length_sec=_to_float(bm_entry.get("hit_length") or bm_entry.get("total_length")),
+            object_count=obj_count,
+            difficulty_rating=_to_float(bm_entry.get("difficulty_rating")),
+            cover_url=str(cover_url) if cover_url else None,
             mirror=mirror_name,
         )
 
@@ -419,13 +497,104 @@ class BeatmapMirrorCache:
             if bytes_written < 512:
                 raise RuntimeError(f"слишком маленький файл ({bytes_written} Б)")
 
+    async def find_cached(self, beatmap_md5: str) -> CacheResult | None:
+        """Быстро проверяет наличие карты в локальном кэше temp по MD5."""
+        md5 = beatmap_md5.strip().lower()
+        async with self._lock:
+            self._sync_index_with_disk()
+            cached = self._find_cached_by_md5(md5)
+            if cached is None:
+                return None
+            _, entry, path = cached
+            artist = entry.get("artist") or ""
+            title = entry.get("title") or path.stem
+            display = f"{artist} - {title}" if artist and title else title
+            return CacheResult(
+                osz_path=path,
+                from_cache=True,
+                mirror=entry.get("mirror"),
+                beatmapset_id=entry.get("beatmapset_id"),
+                display_name=display,
+            )
+
+    async def lookup_beatmap(self, beatmap_md5: str) -> tuple[BeatmapLookupResult | None, list[str]]:
+        """Ищет метаданные карты по MD5 через зеркала (Mino -> osu.direct -> Nerinyan)."""
+        md5 = beatmap_md5.strip().lower()
+        headers = {"User-Agent": USER_AGENT}
+        async with aiohttp.ClientSession(headers=headers) as session:
+            return await self._lookup_md5_on_mirrors(session, md5)
+
+    async def fetch_web_beatmap_assets(
+        self,
+        lookup: BeatmapLookupResult,
+    ) -> tuple[bytes | None, bytes | None]:
+        """
+        Параллельно скачивает лёгкий файл .osu с osu.ppy.sh (для точного расчёта звёзд и метаданных)
+        и обложку с assets.ppy.sh — занимает ~0.4–0.9 с до скачивания полного .osz.
+        """
+        headers = {"User-Agent": USER_AGENT}
+
+        async def _fetch_osu(session: aiohttp.ClientSession) -> bytes | None:
+            if not lookup.beatmap_id:
+                return None
+            urls = [
+                f"https://osu.ppy.sh/osu/{lookup.beatmap_id}",
+                f"https://catboy.best/osu/{lookup.beatmap_id}",
+            ]
+            for url in urls:
+                try:
+                    async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                        if resp.status != 200:
+                            continue
+                        data = await resp.read()
+                        if len(data) >= 64 and b"osu file format" in data[:128]:
+                            return data
+                except Exception:
+                    continue
+            return None
+
+        async def _fetch_cover(session: aiohttp.ClientSession) -> bytes | None:
+            urls: list[str] = []
+            if lookup.cover_url:
+                urls.append(lookup.cover_url)
+            set_id = lookup.beatmapset_id
+            for fallback in (
+                f"https://assets.ppy.sh/beatmaps/{set_id}/covers/list@2x.jpg",
+                f"https://assets.ppy.sh/beatmaps/{set_id}/covers/card@2x.jpg",
+                f"https://assets.ppy.sh/beatmaps/{set_id}/covers/cover@2x.jpg",
+            ):
+                if fallback not in urls:
+                    urls.append(fallback)
+            for url in urls:
+                try:
+                    async with session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                        if resp.status != 200:
+                            continue
+                        ct = (resp.headers.get("Content-Type") or "").lower()
+                        if ct and "image" not in ct:
+                            continue
+                        data = await resp.read()
+                        if len(data) >= 512:
+                            return data
+                except Exception:
+                    continue
+            return None
+
+        async with aiohttp.ClientSession(headers=headers) as session:
+            osu_bytes, bg_bytes = await asyncio.gather(
+                _fetch_osu(session),
+                _fetch_cover(session),
+            )
+            return osu_bytes, bg_bytes
+
     async def ensure_beatmap(
         self,
         beatmap_md5: str,
         on_status: Callable[[str], Awaitable[None]] | None = None,
+        pre_lookup: BeatmapLookupResult | None = None,
     ) -> CacheResult:
         """
-        Гарантирует наличие .osz в папке temp (берёт из кэша или скачивает без видео с зеркал).
+        Гарантирует наличие .osz в папке temp (берёт из кэша или скачивает с зеркал).
         При превышении лимита 5 ГБ удаляет самые старые скачанные карты.
         """
         md5 = beatmap_md5.strip().lower()
@@ -455,12 +624,14 @@ class BeatmapMirrorCache:
                     display_name=display,
                 )
 
-            # 2. Поиск beatmapset_id по MD5 на зеркалах
-            await _notify(f"Ищу карту по MD5 ({md5[:8]}...) на зеркалах...")
-
+            # 2. Поиск beatmapset_id по MD5 на зеркалах (или используем уже найденный pre_lookup)
             headers = {"User-Agent": USER_AGENT}
             async with aiohttp.ClientSession(headers=headers) as session:
-                lookup, lookup_errors = await self._lookup_md5_on_mirrors(session, md5)
+                if pre_lookup is not None:
+                    lookup = pre_lookup
+                    lookup_errors: list[str] = []
+                else:
+                    lookup, lookup_errors = await self._lookup_md5_on_mirrors(session, md5)
                 if lookup is None:
                     return CacheResult(
                         osz_path=None,
@@ -496,11 +667,10 @@ class BeatmapMirrorCache:
                 best_title = lookup.title
                 matched_exact_md5 = False
 
+                await _notify(f"Скачиваю битмап «{lookup.display_name}» с зеркал...")
+
                 try:
                     for mirror_name, url in download_mirrors:
-                        await _notify(
-                            f"Скачиваю карту «{lookup.display_name}» с {mirror_name}..."
-                        )
                         part_path = self.work_dir / f".dl_{lookup.beatmapset_id}_{mirror_name}_{int(time.time() * 1000)}.osz.part"
                         try:
                             await self._download_osz_from_url(session, url, part_path)
