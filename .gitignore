@@ -19,6 +19,7 @@ skins/
 beatmap_cache.json
 skins_index.json
 user_settings.json
+chat_settings.json
 dev_config.json
 bot_events.log
 *.log
@@ -33,3 +34,5 @@ bot_events.log
 *.bak
 *.part
 *.tmp
+*.started
+*.error

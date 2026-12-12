@@ -2,7 +2,6 @@ import asyncio
 import json
 import logging
 import os
-import re
 import subprocess
 import time
 from dataclasses import dataclass
@@ -17,6 +16,7 @@ from aiogram.types import (
     BotCommandScopeChat,
     BotCommandScopeDefault,
     CallbackQuery,
+    Chat,
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -25,13 +25,13 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
 )
 
-from audio_capture import CaptureSyncClock, WasapiLoopbackTcpStreamer
 from avatar_cache import AvatarCache
-from beatmap_cache import BeatmapMirrorCache
+from beatmap_cache import BeatmapMirrorCache, CacheResult
+from beatmap_card import BeatmapStats, extract_beatmap_stats_from_osz, parse_osu_bytes, render_beatmap_card
+from chat_settings import ChatSettingsStore
 from osr_parser import ReplayInfo, parse_osr_header
 from skin_repo import LAZER_DEFAULT_SKINS, LAZER_DEFAULT_SKINS_BY_KEY, SkinRepository
 from user_settings import UserSettingsStore
-from video_capture import Win32WindowTcpStreamer, push_process_window_to_back
 
 logging.basicConfig(
     level=logging.INFO,
@@ -78,28 +78,35 @@ OSU_RELEASE_DIR = Path(
     or (BOT_DIR.parent / "osu" / "osu.Desktop" / "bin" / "Release")
 )
 
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    try:
+        val = int(os.getenv(name, str(default)).strip())
+    except ValueError:
+        val = default
+    return max(lo, min(hi, val))
+
+
 # Изолированный профиль отдельного рендер-клиента osu!lazer (%AppData%\<RENDER_PROFILE_NAME>).
 # Не трогает настройки, аудиоустройство, скины и базу основного клиента osu!lazer.
 RENDER_PROFILE_NAME = os.getenv("RENDER_PROFILE_NAME", "osu-bot-render").strip() or "osu-bot-render"
 
-# Виртуальное устройство воспроизведения, куда выводит звук ТОЛЬКО рендер-клиент
-# в резервном 1x-режиме (основное аудиоустройство системы остаётся свободным).
-# Оставь пустым в .env, чтобы писать только видео без звука в 1x-режиме.
-_raw_audio_dev = os.getenv("RENDER_AUDIO_DEVICE")
-RENDER_AUDIO_DEVICE: str | None = (
-    (_raw_audio_dev.strip() or None)
-    if _raw_audio_dev is not None
-    else "CABLE Input (VB-Audio Virtual Cable)"
-)
+# Параметры качества и скорости оффлайн-движка RenderEngine v2 (задаются в .env)
+OFFLINE_WIDTH = _env_int("OFFLINE_WIDTH", 1280, 640, 3840) & ~1
+OFFLINE_HEIGHT = _env_int("OFFLINE_HEIGHT", 720, 360, 2160) & ~1
+OFFLINE_FPS = _env_int("OFFLINE_FPS", 60, 30, 240)
+OFFLINE_CRF = _env_int("OFFLINE_CRF", 18, 14, 32)
+OFFLINE_PRESET = os.getenv("OFFLINE_PRESET", "medium").strip().lower() or "medium"
+OFFLINE_ENCODER = os.getenv("OFFLINE_ENCODER", "auto").strip().lower() or "auto"
+AUDIO_BITRATE_KBPS = _env_int("AUDIO_BITRATE_KBPS", 160, 96, 320)
 
 WORK_DIR = BOT_DIR / "work"
 WORK_DIR.mkdir(parents=True, exist_ok=True)
 
-# Папка со скачанными с зеркал картами (.osz без видео) и лимит кэша (5 ГБ)
+# Папка со скачанными с зеркал картами (.osz) и лимит кэша
 TEMP_DIR = BOT_DIR / "temp"
 TEMP_DIR.mkdir(parents=True, exist_ok=True)
 CACHE_INDEX_PATH = BOT_DIR / "beatmap_cache.json"
-MAX_CACHE_BYTES = 5 * 1024 * 1024 * 1024  # 5 GiB
+MAX_CACHE_BYTES = _env_int("MAX_CACHE_GB", 5, 1, 200) * 1024 * 1024 * 1024
 
 beatmap_cache = BeatmapMirrorCache(
     temp_dir=TEMP_DIR,
@@ -124,21 +131,82 @@ skin_repo = SkinRepository(
 USER_SETTINGS_PATH = BOT_DIR / "user_settings.json"
 user_settings = UserSettingsStore(USER_SETTINGS_PATH)
 
+CHAT_SETTINGS_PATH = BOT_DIR / "chat_settings.json"
+chat_settings = ChatSettingsStore(CHAT_SETTINGS_PATH)
+
 # === ВЕТКИ ДОСТУПА (dev / user) ===
-BRANCH_DEV = "dev"
-BRANCH_USER = "user"
 try:
     DEV_USER_ID = int(os.getenv("DEV_USER_ID", "0").strip() or "0")
 except ValueError:
     DEV_USER_ID = 0
+
+BOT_ID: int | None = None
+BOT_USERNAME: str = ""
 
 
 def is_dev(user_id: int | None) -> bool:
     return DEV_USER_ID > 0 and user_id == DEV_USER_ID
 
 
-def get_user_branch(user_id: int | None) -> str:
-    return BRANCH_DEV if is_dev(user_id) else BRANCH_USER
+def is_group_settings_owner(user_id: int | None) -> bool:
+    """Глобальные настройки беседы может менять только владелец бота (DEV_USER_ID из .env)."""
+    return is_dev(user_id)
+
+
+def is_group_chat(chat: Chat | None) -> bool:
+    return chat is not None and chat.type in ("group", "supergroup")
+
+
+def is_bot_mentioned(message: Message) -> bool:
+    """Проверяет, отмечен ли бот (@username или text_mention) в тексте или подписи сообщения."""
+    target_username = BOT_USERNAME.lower()
+
+    for content, entities in (
+        (message.text, message.entities),
+        (message.caption, message.caption_entities),
+    ):
+        if not content:
+            continue
+
+        if entities:
+            for ent in entities:
+                if ent.type == "mention" and target_username:
+                    try:
+                        raw_mention = ent.extract_from(content)
+                    except Exception:
+                        raw_mention = content[ent.offset : ent.offset + ent.length]
+                    if raw_mention.lstrip("@").lower() == target_username:
+                        return True
+                elif ent.type == "text_mention" and ent.user is not None:
+                    if BOT_ID is not None and ent.user.id == BOT_ID:
+                        return True
+                    if target_username and (ent.user.username or "").lower() == target_username:
+                        return True
+                elif ent.type == "bot_command" and target_username:
+                    try:
+                        raw_cmd = ent.extract_from(content)
+                    except Exception:
+                        raw_cmd = content[ent.offset : ent.offset + ent.length]
+                    if raw_cmd.lower().endswith(f"@{target_username}"):
+                        return True
+
+        # Запасная проверка по тексту с границами слова (если entities отсутствуют)
+        if target_username:
+            needle = f"@{target_username}"
+            low = content.lower()
+            start = 0
+            while True:
+                idx = low.find(needle, start)
+                if idx < 0:
+                    break
+                end_idx = idx + len(needle)
+                left_ok = idx == 0 or not (low[idx - 1].isalnum() or low[idx - 1] == "_")
+                right_ok = end_idx == len(low) or not (low[end_idx].isalnum() or low[end_idx] == "_")
+                if left_ok and right_ok:
+                    return True
+                start = end_idx
+
+    return False
 
 
 USER_COMMANDS = [
@@ -148,6 +216,7 @@ USER_COMMANDS = [
 ]
 
 DEV_ONLY_COMMANDS = [
+    BotCommand(command="autorender", description="🌐 [dev] Режим авторендера в беседе"),
     BotCommand(command="logs", description="📊 [dev] Логи активности и уведомления"),
     BotCommand(command="skin", description="🎨 [dev] Выбрать или удалить скин"),
     BotCommand(command="skin_url", description="🔗 [dev] Загрузить .osk скин по ссылке"),
@@ -260,16 +329,11 @@ async def maybe_prompt_logs_consent(message: Message) -> None:
     except Exception:
         pass
 
-# Включить быстрый оффлайн-движок RenderEngine (в 5-7x быстрее реального времени, без VB-Cable).
-# При непредвиденной ошибке оффлайн-режима бот автоматически откатится на обычный 1x-рендер.
-USE_OFFLINE_ENGINE = True
-
-# Целевой лимит размера видео для Telegram (в МБ)
-TELEGRAM_LIMIT_MB = 45.0
-TARGET_ENCODE_MB = 41.5
-AUDIO_BITRATE_KBPS = 128
+# Целевой лимит размера видео для Telegram (в МБ, жёсткий потолок Telegram = 50 МБ)
+TELEGRAM_LIMIT_MB = 48.0
+TARGET_ENCODE_MB = 44.0
 MAX_VIDEO_BITRATE_KBPS = 4500
-MIN_VIDEO_BITRATE_KBPS = 350
+MIN_VIDEO_BITRATE_KBPS = 450
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -279,7 +343,7 @@ dp = Dispatcher()
 class RenderJob:
     job_id: str
     message: Message
-    status_message: Message
+    status_message: Message | None
     filename: str
     replay_path: Path
     replay_info: ReplayInfo
@@ -403,18 +467,17 @@ active_job: RenderJob | None = None
 _job_seq = 0
 
 
-def calc_target_video_bitrate_kbps(duration_sec: float | None, target_mb: float = TARGET_ENCODE_MB) -> int:
-    """Подбирает видеобитрейт (kbps), чтобы видео + аудио гарантированно уложились в target_mb."""
+def calc_target_video_bitrate_kbps(
+    duration_sec: float | None,
+    target_mb: float = TARGET_ENCODE_MB,
+    audio_kbps: int = AUDIO_BITRATE_KBPS,
+) -> int:
+    """Подбирает максимально стабильный видеобитрейт для 720p60 под лимит target_mb."""
     if not duration_sec or duration_sec <= 0:
-        return 2200
+        return 3000
     total_kbps = (target_mb * 8.0 * 1024.0) / duration_sec
-    video_kbps = int(total_kbps - AUDIO_BITRATE_KBPS - 64)
+    video_kbps = int(total_kbps - audio_kbps - 64)
     return max(MIN_VIDEO_BITRATE_KBPS, min(MAX_VIDEO_BITRATE_KBPS, video_kbps))
-
-
-async def probe_video_duration(video_path: Path) -> float | None:
-    dur, _, _ = await probe_video_metadata(video_path)
-    return dur
 
 
 async def probe_video_metadata(video_path: Path) -> tuple[float | None, int, int]:
@@ -432,8 +495,8 @@ async def probe_video_metadata(video_path: Path) -> tuple[float | None, int, int
         )
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=10)
         text = out.decode("utf-8", errors="ignore")
-        width = 1280
-        height = 720
+        width = OFFLINE_WIDTH
+        height = OFFLINE_HEIGHT
         duration: float | None = None
         for line in text.splitlines():
             if "=" not in line:
@@ -452,7 +515,7 @@ async def probe_video_metadata(video_path: Path) -> tuple[float | None, int, int
                     pass
         return duration, width, height
     except Exception:
-        return None, 1280, 720
+        return None, OFFLINE_WIDTH, OFFLINE_HEIGHT
 
 
 async def extract_video_thumbnail(video_path: Path, thumb_path: Path, duration: float | None) -> Path | None:
@@ -480,9 +543,9 @@ async def extract_video_thumbnail(video_path: Path, thumb_path: Path, duration: 
     return None
 
 
-async def compress_video_to_limit(video_path: Path, target_mb: float = 42.0) -> bool:
-    """Дожимает видео под лимит Telegram (45 МБ), если первый проход превысил порог."""
-    duration = await probe_video_duration(video_path)
+async def compress_video_to_limit(video_path: Path, target_mb: float = 43.0) -> bool:
+    """Дожимает видео под лимит Telegram (46 МБ), если первый проход превысил порог."""
+    duration, _, _ = await probe_video_metadata(video_path)
     if not duration:
         return False
 
@@ -490,17 +553,18 @@ async def compress_video_to_limit(video_path: Path, target_mb: float = 42.0) -> 
     tmp_out = video_path.with_name(f".reenc_{video_path.name}")
     tmp_out.unlink(missing_ok=True)
 
-    # Используем libx264 (лучшее качество на низком битрейте + 2с GOP для плавного стриминга в Telegram)
     encoder_variants = [
         [
-            "-c:v", "libx264", "-preset", "fast",
+            "-c:v", "libx264", "-preset", "medium", "-threads", "0",
             "-profile:v", "high", "-level:v", "4.1",
-            "-g", "120", "-keyint_min", "60", "-sc_threshold", "40", "-bf", "2",
-            "-b:v", f"{vbitrate}k", "-maxrate", f"{int(vbitrate * 1.15)}k", "-bufsize", f"{vbitrate * 2}k",
+            "-g", str(OFFLINE_FPS * 2), "-keyint_min", str(OFFLINE_FPS), "-sc_threshold", "40", "-bf", "2",
+            "-x264-params", "aq-mode=2:aq-strength=1.0",
+            "-b:v", f"{vbitrate}k", "-maxrate", f"{int(vbitrate * 1.15)}k", "-bufsize", f"{vbitrate * 3}k",
         ],
         [
-            "-c:v", "h264_amf", "-quality", "quality",
-            "-profile:v", "high", "-level:v", "4.1", "-g", "120",
+            "-c:v", "h264_amf", "-quality", "quality", "-vbaq", "1",
+            "-bf", "2", "-max_b_frames", "2", "-bf_ref", "1",
+            "-profile:v", "high", "-level:v", "4.1", "-g", str(OFFLINE_FPS * 2),
             "-rc", "vbr_peak", "-b:v", f"{vbitrate}k", "-maxrate", f"{int(vbitrate * 1.15)}k",
         ],
     ]
@@ -537,7 +601,83 @@ def find_osu_exe() -> Path | None:
     return next(OSU_RELEASE_DIR.rglob("osu!.exe"), None)
 
 
-def build_settings_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+async def calculate_star_rating(
+    osu_exe: Path,
+    osu_bytes: bytes | None,
+    mode: int,
+    mods_bitmask: int,
+    job_id: str,
+) -> float | None:
+    """Вычисляет официальную звёздность (Star Rating) с учётом модов через встроенный DifficultyCalculator osu!lazer."""
+    if not osu_bytes:
+        return None
+    tmp_osu = WORK_DIR / f".sr_{job_id}.osu"
+    tmp_out = WORK_DIR / f".sr_{job_id}.txt"
+    try:
+        tmp_osu.write_bytes(osu_bytes)
+        tmp_out.unlink(missing_ok=True)
+        cmd = [
+            str(osu_exe),
+            f"--calc-sr={tmp_osu}",
+            f"--calc-mode={mode}",
+            f"--calc-mods={mods_bitmask}",
+            f"--calc-sr-out={tmp_out}",
+        ]
+        await asyncio.to_thread(
+            subprocess.run,
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if tmp_out.is_file():
+            val = float(tmp_out.read_text(encoding="utf-8", errors="ignore").strip())
+            return val if val > 0 else None
+        return None
+    except Exception as exc:
+        logging.warning("Не удалось посчитать Star Rating: %s", exc)
+        return None
+    finally:
+        tmp_osu.unlink(missing_ok=True)
+        tmp_out.unlink(missing_ok=True)
+
+
+def _bot_mention_label() -> str:
+    return f"@{BOT_USERNAME}" if BOT_USERNAME else "@бота"
+
+
+def build_group_autorender_view(chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    auto_on = chat_settings.is_auto_render(chat_id)
+    mention = _bot_mention_label()
+    mode_text = (
+        "✅ Автоматически (сразу при отправке .osr)"
+        if auto_on
+        else f"📣 Только по упоминанию ({mention})"
+    )
+    text = (
+        "🌐 Глобальные настройки беседы\n\n"
+        f"Режим рендера в этой беседе: {mode_text}\n\n"
+        "• ✅ Авторендер Вкл — любой .osr в беседе рендерится сразу.\n"
+        f"• 📣 Авторендер Выкл — бот рендерит .osr только если отметить {mention} "
+        "в подписи к файлу или ответом на сообщение с .osr.\n\n"
+        "ℹ️ В личных сообщениях реплеи всегда рендерятся автоматически."
+    )
+    btn_label = (
+        "🌐 Авторендер в беседе: Вкл"
+        if auto_on
+        else "📣 Авторендер в беседе: Выкл (по @)"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=btn_label, callback_data=f"grp:{chat_id}:toggle_auto")],
+            [InlineKeyboardButton(text="❌ Закрыть", callback_data=f"grp:{chat_id}:close")],
+        ]
+    )
+    return text, kb
+
+
+def build_settings_view(user_id: int, chat: Chat | None = None) -> tuple[str, InlineKeyboardMarkup]:
     active_skin = skin_repo.get_active_skin(user_id)
     cfg = user_settings.get(user_id)
     sb_state = "Вкл" if cfg.storyboard else "Выкл"
@@ -545,6 +685,14 @@ def build_settings_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     ignore_colours_state = "Вкл" if cfg.ignore_beatmap_colours else "Выкл"
     ignore_hs_state = "Вкл" if cfg.ignore_beatmap_hitsounds else "Выкл"
     logs_state = "Подробные" if cfg.logs_consent is True else "Минимальные"
+
+    group_line = ""
+    group_auto_on = True
+    in_group = is_group_chat(chat)
+    if in_group and chat is not None:
+        group_auto_on = chat_settings.is_auto_render(chat.id)
+        group_mode_str = "Авторендер" if group_auto_on else f"По упоминанию ({_bot_mention_label()})"
+        group_line = f"🌐 Режим беседы: {group_mode_str}\n"
 
     text = (
         "⚙️ Настройки рендера\n\n"
@@ -555,20 +703,28 @@ def build_settings_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
         f"🖱️ Курсор: {cfg.cursor_size:.2f}x | 🌑 Dim: {cfg.dim}%\n"
         f"🎬 Видео / сториборд: {sb_state}\n"
         f"🎨 Игнор скинов карт: {ignore_skins_state} | 🌈 Игнор цветов карт: {ignore_colours_state}\n"
-        f"📊 Сбор логов: {logs_state}\n\n"
+        f"📊 Сбор логов: {logs_state}\n"
+        f"{group_line}\n"
         "Выбери раздел:"
     )
 
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="🎨 Скины", callback_data=f"cfg:{user_id}:skins")],
-            [InlineKeyboardButton(text="🔊 Звук", callback_data=f"cfg:{user_id}:sound")],
-            [InlineKeyboardButton(text="🖼️ Графика", callback_data=f"cfg:{user_id}:graphics")],
-            [InlineKeyboardButton(text=f"📊 Подробные логи: {'Вкл' if cfg.logs_consent is True else 'Выкл'}", callback_data=f"cfg:{user_id}:lconsent")],
-            [InlineKeyboardButton(text="❌ Закрыть", callback_data=f"cfg:{user_id}:close")],
-        ]
-    )
-    return text, kb
+    rows = [
+        [InlineKeyboardButton(text="🎨 Скины", callback_data=f"cfg:{user_id}:skins")],
+        [InlineKeyboardButton(text="🔊 Звук", callback_data=f"cfg:{user_id}:sound")],
+        [InlineKeyboardButton(text="🖼️ Графика", callback_data=f"cfg:{user_id}:graphics")],
+        [InlineKeyboardButton(text=f"📊 Подробные логи: {'Вкл' if cfg.logs_consent is True else 'Выкл'}", callback_data=f"cfg:{user_id}:lconsent")],
+    ]
+    # Глобальный тумблер беседы доступен только в беседах и только владельцу бота (DEV_USER_ID)
+    if in_group and is_group_settings_owner(user_id):
+        toggle_label = (
+            "🌐 Авторендер в беседе: Вкл"
+            if group_auto_on
+            else "📣 Авторендер в беседе: Выкл (по @)"
+        )
+        rows.append([InlineKeyboardButton(text=toggle_label, callback_data=f"cfg:{user_id}:gauto")])
+    rows.append([InlineKeyboardButton(text="❌ Закрыть", callback_data=f"cfg:{user_id}:close")])
+
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def build_sound_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
@@ -725,33 +881,10 @@ def build_default_skins_view(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
 
 def build_manual_volume_prompt(user_id: int, channel: str) -> tuple[str, InlineKeyboardMarkup]:
     audio = user_settings.get(user_id)
-    if channel == "all":
-        text = (
-            "✏️ Ручной ввод звука\n\n"
-            "Напиши в чат 4 числа от 0 до 100 через пробел в порядке:\n"
-            "Общий Музыка Эффекты Хитсаунды\n"
-            "Например: 60 60 60 60  или  60 40 40 60\n\n"
-            "Либо выбери один конкретный канал кнопкой ниже:"
-        )
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(text=f"🔊 Общий ({audio.master}%)", callback_data=f"cfg:{user_id}:vm:master"),
-                    InlineKeyboardButton(text=f"🎵 Музыка ({audio.music}%)", callback_data=f"cfg:{user_id}:vm:music"),
-                ],
-                [
-                    InlineKeyboardButton(text=f"✨ Эффекты ({audio.effects}%)", callback_data=f"cfg:{user_id}:vm:effects"),
-                    InlineKeyboardButton(text=f"🥁 Хитсаунды ({audio.hitsounds}%)", callback_data=f"cfg:{user_id}:vm:hitsounds"),
-                ],
-                [InlineKeyboardButton(text="❌ Отмена", callback_data=f"cfg:{user_id}:cancel_input")],
-            ]
-        )
-        return text, kb
-
     icon, label = CHANNEL_LABELS[channel]
     cur = getattr(audio, channel)
     text = (
-        f"✏️ Ручной ввод: {icon} {label} (сейчас {cur}%)\n\n"
+        f"✏️ Ввод громкости: {icon} {label} (сейчас {cur}%)\n\n"
         "Напиши в чат целое число от 0 до 100 (например: 35 или 50)."
     )
     kb = InlineKeyboardMarkup(
@@ -766,24 +899,11 @@ def build_manual_volume_prompt(user_id: int, channel: str) -> tuple[str, InlineK
 async def cmd_help(message: Message):
     uid = message.from_user.id if message.from_user is not None else None
     text = (
-        "Скинь файл реплея (.osr) прямо в чат — я сам определю карту по MD5, "
-        "скачаю её с зеркал без видео (если нет в кэше), запущу в отдельном osu!lazer "
-        "с твоим персональным скином (по умолчанию Yugen) и твоим звуком, запишу видео и пришлю ответом.\n\n"
-        "Используй кнопку «⚙️ Настройки» ниже или команды:\n"
-        "• /settings — Настройки (скины, звук, графика)\n"
-        "• /queue — текущая очередь рендеров\n"
-        "• Чтобы добавить свой скин: «⚙️ Настройки» → «🎨 Скины» → «➕ Добавить свой скин»"
+        "Привет! 👋\n"
+        "Кидай реплей, а я тебе его сгенерирую видео ✨\n\n"
+        "‼️ Также ты можешь изменить поведение рендера в <b>⚙️ Настройках</b> или через /settings"
     )
-    if is_dev(uid):
-        text += (
-            "\n\n🛠 Ветка dev (только для тебя):\n"
-            "• /logs — логи активности и уведомления в ЛС\n"
-            "• /skin — выбрать или удалить скин командой\n"
-            "• /skin_url <ссылка> — загрузить .osk по ссылке\n"
-            "• /skins — список всех скинов на сервере\n"
-            "• /cache — состояние кэша карт (temp)"
-        )
-    await message.reply(text, reply_markup=MAIN_MENU_KB)
+    await message.reply(text, reply_markup=MAIN_MENU_KB, parse_mode="HTML")
 
     if message.text and message.text.strip().lower().startswith("/start"):
         user_label = format_user_label(message)
@@ -873,7 +993,7 @@ async def cmd_settings(message: Message):
     if message.from_user is None:
         return
     pending_actions.pop(message.from_user.id, None)
-    text, kb = build_settings_view(message.from_user.id)
+    text, kb = build_settings_view(message.from_user.id, chat=message.chat)
     await message.reply(text, reply_markup=kb)
     await maybe_prompt_logs_consent(message)
 
@@ -928,14 +1048,14 @@ async def handle_settings_callback(callback: CallbackQuery):
         elif prev_type in ("dim", "cursor"):
             text, kb = build_graphics_view(uid)
         else:
-            text, kb = build_settings_view(uid)
+            text, kb = build_settings_view(uid, chat=callback.message.chat)
         await _edit(text, kb)
         await callback.answer("Отменено")
         return
 
     if action == "home":
         pending_actions.pop(uid, None)
-        text, kb = build_settings_view(uid)
+        text, kb = build_settings_view(uid, chat=callback.message.chat)
         await _edit(text, kb)
         await callback.answer()
         return
@@ -1024,20 +1144,8 @@ async def handle_settings_callback(callback: CallbackQuery):
             await callback.answer(str(exc), show_alert=True)
         return
 
-    if action == "va":
-        text, kb = build_volume_view(uid)
-        await _edit(text, kb)
-        await callback.answer("Нажми на канал, чтобы ввести значение вручную")
-        return
-
     if action == "vm" and len(parts) >= 4:
         channel = parts[3]
-        if channel == "all":
-            pending_actions[uid] = {"type": "vol_all"}
-            text, kb = build_manual_volume_prompt(uid, "all")
-            await _edit(text, kb)
-            await callback.answer("Напиши 4 числа в чат или выбери канал")
-            return
         if channel in CHANNEL_LABELS:
             pending_actions[uid] = {"type": "vol_channel", "channel": channel}
             text, kb = build_manual_volume_prompt(uid, channel)
@@ -1051,17 +1159,6 @@ async def handle_settings_callback(callback: CallbackQuery):
         text, kb = build_volume_view(uid)
         await _edit(text, kb)
         await callback.answer("Звук сброшен на 60 / 60 / 60 / 60.")
-        return
-
-    if action == "ca" and len(parts) >= 4:
-        try:
-            delta = float(parts[3])
-            cfg = user_settings.adjust_cursor_size(uid, delta)
-            text, kb = build_graphics_view(uid)
-            await _edit(text, kb)
-            await callback.answer(f"Размер курсора: {cfg.cursor_size:.2f}x")
-        except Exception as exc:
-            await callback.answer(str(exc), show_alert=True)
         return
 
     if action == "cm":
@@ -1122,10 +1219,91 @@ async def handle_settings_callback(callback: CallbackQuery):
         new_val = not (cur.logs_consent is True)
         user_settings.set_logs_consent(uid, new_val)
         consent_prompted_users.discard(uid)
-        text, kb = build_settings_view(uid)
+        text, kb = build_settings_view(uid, chat=callback.message.chat)
         await _edit(text, kb)
         await callback.answer(
             "Подробные логи: Вкл" if new_val else "Подробные логи: Выкл (минимальные)"
+        )
+        return
+
+    if action == "gauto":
+        if not is_group_chat(callback.message.chat):
+            await callback.answer("В личных сообщениях рендер всегда автоматический.", show_alert=True)
+            return
+        if not is_group_settings_owner(callback.from_user.id):
+            await callback.answer("⛔ Глобальные настройки беседы может менять только владелец бота.", show_alert=True)
+            return
+        new_auto = chat_settings.toggle_auto_render(callback.message.chat.id)
+        text, kb = build_settings_view(uid, chat=callback.message.chat)
+        await _edit(text, kb)
+        await callback.answer(
+            "Авторендер в беседе: Вкл" if new_auto else "Авторендер в беседе: Выкл (только по упоминанию)"
+        )
+        return
+
+    await callback.answer()
+
+
+@dp.message(Command("autorender"))
+async def cmd_autorender(message: Message, command: CommandObject):
+    if message.from_user is None or not is_group_settings_owner(message.from_user.id):
+        return
+    if not is_group_chat(message.chat):
+        await message.reply(
+            "ℹ️ Тумблер авторендера работает только в беседах — в личных сообщениях реплеи всегда рендерятся автоматически."
+        )
+        return
+
+    arg = (command.args or "").strip().lower()
+    if arg in ("on", "1", "true", "yes", "вкл", "да"):
+        chat_settings.set_auto_render(message.chat.id, True)
+    elif arg in ("off", "0", "false", "no", "выкл", "нет"):
+        chat_settings.set_auto_render(message.chat.id, False)
+
+    text, kb = build_group_autorender_view(message.chat.id)
+    await message.reply(text, reply_markup=kb)
+
+
+@dp.callback_query(F.data.startswith("grp:"))
+async def handle_group_settings_callback(callback: CallbackQuery):
+    if callback.from_user is None or callback.message is None or not callback.data:
+        return
+    if not is_group_settings_owner(callback.from_user.id):
+        await callback.answer("⛔ Глобальные настройки беседы может менять только владелец бота.", show_alert=True)
+        return
+
+    parts = callback.data.split(":")
+    if len(parts) != 3:
+        await callback.answer()
+        return
+
+    try:
+        target_chat_id = int(parts[1])
+    except ValueError:
+        await callback.answer()
+        return
+
+    action = parts[2]
+    if action == "close":
+        try:
+            await callback.message.delete()
+        except Exception:
+            await callback.answer("Закрыто")
+        return
+
+    if action == "toggle_auto":
+        if not is_group_chat(callback.message.chat) or callback.message.chat.id != target_chat_id:
+            await callback.answer("Эта настройка работает только в беседе.", show_alert=True)
+            return
+        new_auto = chat_settings.toggle_auto_render(target_chat_id)
+        text, kb = build_group_autorender_view(target_chat_id)
+        try:
+            await callback.message.edit_text(text, reply_markup=kb)
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in str(exc).lower():
+                raise
+        await callback.answer(
+            "Авторендер в беседе: Вкл" if new_auto else "Авторендер в беседе: Выкл (только по упоминанию)"
         )
         return
 
@@ -1382,6 +1560,11 @@ async def handle_document(message: Message):
     if ext != ".osr":
         return
 
+    # В беседах учитываем тумблер авторендера (в личных сообщениях рендер всегда автоматический)
+    if is_group_chat(message.chat) and not chat_settings.is_auto_render(message.chat.id):
+        if not is_bot_mentioned(message):
+            return
+
     await handle_replay(message)
 
 
@@ -1389,6 +1572,19 @@ async def handle_document(message: Message):
 async def handle_pending_text_input(message: Message):
     if message.from_user is None or not message.text:
         return
+
+    # В беседе можно отметить бота (@username) ответом на сообщение с .osr — запустим его рендер
+    if (
+        is_group_chat(message.chat)
+        and message.reply_to_message is not None
+        and message.reply_to_message.document is not None
+        and is_bot_mentioned(message)
+    ):
+        reply_doc_name = message.reply_to_message.document.file_name or ""
+        if Path(reply_doc_name).suffix.lower() == ".osr":
+            await handle_replay(message, doc_message=message.reply_to_message)
+            return
+
     uid = message.from_user.id
     state = pending_actions.get(uid)
     if not state:
@@ -1468,26 +1664,6 @@ async def handle_pending_text_input(message: Message):
         await message.reply(text, reply_markup=kb)
         return
 
-    if action_type == "vol_all":
-        tokens = [t.rstrip("%") for t in re.split(r"[\s,;]+", raw_text) if t.strip()]
-        if len(tokens) != 4 or not all(t.isdigit() and 0 <= int(t) <= 100 for t in tokens):
-            await message.reply(
-                "Напиши 4 числа от 0 до 100 через пробел в порядке:\n"
-                "Общий Музыка Эффекты Хитсаунды\n"
-                "Например: 60 60 60 60"
-            )
-            return
-
-        master, music, effects, hitsounds = (int(t) for t in tokens)
-        pending_actions.pop(uid, None)
-        user_settings.set_volume(uid, "master", master)
-        user_settings.set_volume(uid, "music", music)
-        user_settings.set_volume(uid, "effects", effects)
-        user_settings.set_volume(uid, "hitsounds", hitsounds)
-        text, kb = build_volume_view(uid)
-        await message.reply(text, reply_markup=kb)
-        return
-
     if action_type == "dim":
         cleaned = raw_text.rstrip("%").strip()
         if not cleaned.isdigit() or not (0 <= int(cleaned) <= 100):
@@ -1517,9 +1693,12 @@ async def handle_pending_text_input(message: Message):
         return
 
 
-async def handle_replay(message: Message):
+async def handle_replay(message: Message, doc_message: Message | None = None):
     global _job_seq
-    doc = message.document
+    source_doc_msg = doc_message or message
+    doc = source_doc_msg.document
+    if doc is None:
+        return
     filename = doc.file_name or "replay.osr"
 
     osu_exe = find_osu_exe()
@@ -1531,14 +1710,14 @@ async def handle_replay(message: Message):
     job_id = f"lazer_{int(time.time())}_{_job_seq}"
     replay_path = WORK_DIR / f"{job_id}.osr"
 
-    status = await message.reply("Скачиваю реплей...")
+    status: Message | None = None
     try:
         file_info = await bot.get_file(doc.file_id)
         await bot.download_file(file_info.file_path, destination=replay_path)
         replay_info = parse_osr_header(replay_path)
     except Exception as exc:
         replay_path.unlink(missing_ok=True)
-        await status.edit_text(f"Не удалось прочитать файл реплея (.osr): {exc}")
+        await message.reply(f"Не удалось прочитать файл реплея (.osr): {exc}")
         actor_uid = message.from_user.id if message.from_user is not None else None
         user_label = format_user_label(message)
         if has_detailed_logs(actor_uid):
@@ -1602,13 +1781,11 @@ async def handle_replay(message: Message):
     queued_jobs.append(job)
     pos = len(queued_jobs) + (1 if active_job is not None else 0)
     if active_job is not None or len(queued_jobs) > 1:
-        await status.edit_text(
-            f"⏳ Поставил реплей «{filename}» в очередь (позиция #{pos}).\n"
-            "Как дойдёт очередь — начну рендер автоматически. Проверить очередь: /queue"
+        job.status_message = await message.reply(
+            f"⏳ В очереди (#{pos})..."
         )
         queue_state = f"⏳ В очереди (#{pos})" if detailed else "кинул реплей (⏳ в очереди)"
     else:
-        await status.edit_text("Реплей принят, запускаю подготовку...")
         queue_state = "⏳ Принят, подготовка..." if detailed else "кинул реплей"
 
     if detailed:
@@ -1633,18 +1810,23 @@ async def _run_offline_render(
     osu_args: list[str],
     video_path: Path,
     error_flag: Path,
-    started_flag: Path,
     vbitrate_kbps: int,
-    update_status,
+    abitrate_kbps: int,
+    width: int,
+    height: int,
 ) -> tuple[bool, str | None]:
-    """Запускает быстрый оффлайн-движок RenderEngine внутри osu!lazer."""
+    """Запускает оффлайн-движок RenderEngine v2 внутри osu!lazer."""
     offline_args = [
         *osu_args,
         f"--offline-output={video_path}",
-        "--offline-fps=60",
-        "--offline-width=1280",
-        "--offline-height=720",
+        f"--offline-fps={OFFLINE_FPS}",
+        f"--offline-width={width}",
+        f"--offline-height={height}",
+        f"--offline-crf={OFFLINE_CRF}",
+        f"--offline-preset={OFFLINE_PRESET}",
+        f"--offline-encoder={OFFLINE_ENCODER}",
         f"--offline-vbitrate={vbitrate_kbps}",
+        f"--offline-abitrate={abitrate_kbps}",
     ]
 
     startupinfo = subprocess.STARTUPINFO()
@@ -1656,24 +1838,12 @@ async def _run_offline_render(
         startupinfo=startupinfo,
     )
 
-    render_start_t = time.monotonic()
-    notified_recording = False
-
-    # Ждём завершения оффлайн-рендера (максимум 10 минут на случай огромного марафона)
-    deadline = render_start_t + 600
+    deadline = time.monotonic() + 600
     while osu_proc.returncode is None:
-        push_process_window_to_back(osu_proc.pid, "osu-bot-render")
-
         if error_flag.exists():
             reason = error_flag.read_text(encoding="utf-8", errors="replace").strip()
             await osu_proc.wait()
             return False, f"FATAL:{reason}"
-
-        if started_flag.exists() and not notified_recording:
-            notified_recording = True
-            await update_status(
-                f"⚡ Идёт ускоренный оффлайн-рендер ({vbitrate_kbps} kbps, до {TELEGRAM_LIMIT_MB:.0f} МБ)..."
-            )
 
         if time.monotonic() > deadline:
             osu_proc.terminate()
@@ -1693,137 +1863,13 @@ async def _run_offline_render(
     return False, f"Оффлайн-рендер завершился без выходного видео (код {osu_proc.returncode})."
 
 
-async def _run_realtime_fallback_render(
-    osu_args: list[str],
-    video_path: Path,
-    error_flag: Path,
-    started_flag: Path,
-    vbitrate_kbps: int,
-    update_status,
-) -> tuple[bool, str | None]:
-    """Запасной 1x реалтайм-рендер через PrintWindow + WASAPI Loopback."""
-    startupinfo = subprocess.STARTUPINFO()
-    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-    startupinfo.wShowWindow = 4  # SW_SHOWNOACTIVATE
-
-    osu_proc = await asyncio.create_subprocess_exec(
-        *osu_args,
-        startupinfo=startupinfo,
-    )
-
-    started = False
-    for _ in range(900):
-        push_process_window_to_back(osu_proc.pid, "osu-bot-render")
-
-        if error_flag.exists():
-            reason = error_flag.read_text(encoding="utf-8", errors="replace").strip()
-            await osu_proc.wait()
-            return False, f"FATAL:{reason}"
-
-        if started_flag.exists():
-            started = True
-            break
-
-        if osu_proc.returncode is not None:
-            return False, "osu!lazer закрылся до начала реплея."
-
-        await asyncio.sleep(0.1)
-
-    if not started:
-        osu_proc.terminate()
-        return False, "Превышено время ожидания запуска реплея (90 сек)."
-
-    await update_status("Идёт фоновая запись геймплея (1x режим)...")
-
-    sync_clock = CaptureSyncClock()
-    audio_streamer: WasapiLoopbackTcpStreamer | None = None
-    video_streamer = Win32WindowTcpStreamer(
-        osu_proc.pid,
-        "osu-bot-render",
-        fps=60,
-        sync_clock=sync_clock,
-    )
-
-    if RENDER_AUDIO_DEVICE:
-        try:
-            audio_streamer = WasapiLoopbackTcpStreamer(RENDER_AUDIO_DEVICE, sync_clock=sync_clock)
-            audio_streamer.start()
-        except Exception as exc:
-            osu_proc.terminate()
-            return False, f"Ошибка захвата звука ({RENDER_AUDIO_DEVICE}): {exc}"
-
-    try:
-        cap_w, cap_h = video_streamer.start()
-    except Exception as exc:
-        if audio_streamer is not None:
-            audio_streamer.stop()
-        osu_proc.terminate()
-        return False, f"Ошибка захвата окна osu!lazer: {exc}"
-
-    ffmpeg_cmd = ["ffmpeg", "-y"]
-    if audio_streamer is not None:
-        ffmpeg_cmd += [
-            "-probesize", "32", "-analyzeduration", "0",
-            "-thread_queue_size", "1024",
-            "-f", "s16le", "-ar", str(audio_streamer.sample_rate), "-ac", str(audio_streamer.output_channels),
-            "-i", audio_streamer.ffmpeg_input_url,
-        ]
-    ffmpeg_cmd += [
-        "-probesize", "32", "-analyzeduration", "0",
-        "-thread_queue_size", "512",
-        "-f", "rawvideo", "-pix_fmt", "bgra", "-s", f"{cap_w}x{cap_h}", "-r", "60",
-        "-i", video_streamer.ffmpeg_input_url,
-    ]
-    ffmpeg_cmd += ["-map", "1:v:0", "-map", "0:a:0"] if audio_streamer is not None else ["-map", "0:v:0"]
-    ffmpeg_cmd += [
-        "-vf", "scale='min(1280,iw)':-2:out_color_matrix=bt709:flags=lanczos",
-        "-c:v", "libx264", "-preset", "fast",
-        "-profile:v", "high", "-level:v", "4.1",
-        "-g", "120", "-keyint_min", "60", "-sc_threshold", "40", "-bf", "2",
-        "-crf", "20",
-        "-maxrate", f"{vbitrate_kbps}k",
-        "-bufsize", f"{max(vbitrate_kbps, int(vbitrate_kbps * 1.5))}k",
-        "-fps_mode", "cfr",
-        "-pix_fmt", "yuv420p",
-        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-    ]
-    if audio_streamer is not None:
-        ffmpeg_cmd += ["-c:a", "aac", "-b:a", f"{AUDIO_BITRATE_KBPS}k"]
-    ffmpeg_cmd += ["-movflags", "+faststart", str(video_path)]
-
-    try:
-        ffmpeg_proc = await asyncio.create_subprocess_exec(
-            *ffmpeg_cmd,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        await osu_proc.wait()
-        video_streamer.stop()
-        if audio_streamer is not None:
-            audio_streamer.stop()
-
-        try:
-            _, ff_err = await asyncio.wait_for(ffmpeg_proc.communicate(input=b"q\n"), timeout=15)
-        except asyncio.TimeoutError:
-            ffmpeg_proc.terminate()
-            ff_err = b""
-    finally:
-        video_streamer.stop()
-        if audio_streamer is not None:
-            audio_streamer.stop()
-
-    if not video_path.exists() or video_path.stat().st_size == 0:
-        err_tail = ff_err.decode("utf-8", errors="replace")[-600:]
-        return False, f"Ошибка записи FFmpeg:\n{err_tail}"
-
-    return True, None
-
-
 async def process_render_job(job: RenderJob):
     osu_exe = find_osu_exe()
     if osu_exe is None:
-        await job.status_message.edit_text("Не найден собранный osu!.exe в папке Release.")
+        if job.status_message is not None:
+            await job.status_message.edit_text("Не найден собранный osu!.exe в папке Release.")
+        else:
+            await job.message.reply("Не найден собранный osu!.exe в папке Release.")
         return
 
     replay_path = job.replay_path
@@ -1832,8 +1878,10 @@ async def process_render_job(job: RenderJob):
     error_flag = Path(f"{replay_path}.error")
     video_path = WORK_DIR / f"{job.job_id}.mp4"
     thumb_path = WORK_DIR / f"{job.job_id}.thumb.jpg"
+    card_path = WORK_DIR / f"{job.job_id}.card.png"
     message = job.message
     status = job.status_message
+    status_is_photo = False
 
     last_status_text = ""
     actor_uid = message.from_user.id if message.from_user is not None else None
@@ -1851,32 +1899,204 @@ async def process_render_job(job: RenderJob):
             edit_message=job.dev_log_message,
         )
 
-    async def update_status(text: str) -> None:
-        nonlocal last_status_text
-        if text != last_status_text:
-            last_status_text = text
+    card_beatmap_id: int | None = None
+    card_beatmapset_id: int | None = None
+
+    def build_card_caption(status_line: str | None) -> str:
+        blocks: list[str] = []
+        if replay_info.player_name:
+            blocks.append(f"Игрок: {replay_info.player_name}")
+        if card_beatmap_id and card_beatmap_id > 0:
+            blocks.append(f"Ссылка на карту: https://osu.ppy.sh/b/{card_beatmap_id}")
+        elif card_beatmapset_id and card_beatmapset_id > 0:
+            blocks.append(f"Ссылка на карту: https://osu.ppy.sh/s/{card_beatmapset_id}")
+        if status_line:
+            blocks.append(status_line)
+        return "\n\n".join(blocks)
+
+    async def update_status(text: str | None) -> None:
+        nonlocal status, last_status_text
+        rendered = build_card_caption(text) if status_is_photo else (text or "")
+        if rendered != last_status_text:
+            last_status_text = rendered
             try:
-                await status.edit_text(text)
+                if status is None:
+                    if rendered:
+                        status = await message.reply(rendered)
+                elif status_is_photo:
+                    await status.edit_caption(caption=rendered)
+                else:
+                    await status.edit_text(rendered)
             except Exception:
                 pass
 
+    async def send_card_as_status(
+        bm_stats: BeatmapStats,
+        sr_val: float | None,
+        status_line: str,
+        *,
+        beatmap_id: int | None = None,
+        beatmapset_id: int | None = None,
+    ) -> bool:
+        nonlocal status, status_is_photo, last_status_text, card_beatmap_id, card_beatmapset_id
+        card_beatmap_id = bm_stats.beatmap_id or beatmap_id or card_beatmap_id
+        card_beatmapset_id = bm_stats.beatmapset_id or beatmapset_id or card_beatmapset_id
+        caption = build_card_caption(status_line)
+        try:
+            generated_card = await asyncio.to_thread(
+                render_beatmap_card,
+                bm_stats,
+                replay_info,
+                card_path,
+                avatar_path=avatar_path,
+                star_rating=sr_val,
+            )
+            if generated_card is not None and generated_card.is_file():
+                photo_msg = await message.reply_photo(
+                    photo=FSInputFile(generated_card),
+                    caption=caption,
+                )
+                if status is not None:
+                    try:
+                        await status.delete()
+                    except Exception:
+                        pass
+                status = photo_msg
+                status_is_photo = True
+                last_status_text = caption
+                return True
+        except Exception as exc:
+            logging.warning("Не удалось создать/отправить карточку карты: %s", exc)
+        return False
+
     try:
         t_start = time.monotonic()
-
-        cache_result, avatar_path = await asyncio.gather(
-            beatmap_cache.ensure_beatmap(
-                replay_info.beatmap_md5,
-                on_status=update_status,
-            ),
-            avatar_cache.get_avatar(replay_info.player_name),
-        )
 
         sender_uid = message.from_user.id if message.from_user is not None else 0
         active_skin = skin_repo.get_active_skin(sender_uid)
         render_cfg = user_settings.get(sender_uid)
 
+        avatar_task = asyncio.create_task(avatar_cache.get_avatar(replay_info.player_name))
+        cached_result = await beatmap_cache.find_cached(replay_info.beatmap_md5)
+        avatar_path: Path | None = None
+
+        card_sent = False
+        if cached_result is not None and cached_result.osz_path is not None:
+            # Карта уже в локальном кэше — сразу показываем карточку и переходим к рендеру
+            cache_result = cached_result
+            render_status_line = "Идёт рендеринг..."
+            try:
+                bm_stats, avatar_path = await asyncio.gather(
+                    asyncio.to_thread(
+                        extract_beatmap_stats_from_osz,
+                        cache_result.osz_path,
+                        replay_info.beatmap_md5,
+                    ),
+                    avatar_task,
+                )
+                if bm_stats is not None:
+                    sr_val = await calculate_star_rating(
+                        osu_exe=osu_exe,
+                        osu_bytes=bm_stats.osu_bytes,
+                        mode=replay_info.mode,
+                        mods_bitmask=replay_info.mods,
+                        job_id=job.job_id,
+                    )
+                    card_sent = await send_card_as_status(
+                        bm_stats,
+                        sr_val,
+                        render_status_line,
+                        beatmapset_id=cache_result.beatmapset_id,
+                    )
+            except Exception as exc:
+                logging.warning("Ошибка подготовки карточки из кэша: %s", exc)
+                if avatar_path is None:
+                    try:
+                        avatar_path = await avatar_task
+                    except Exception:
+                        avatar_path = None
+            if not card_sent:
+                await update_status(render_status_line)
+        else:
+            # Карты нет в кэше: сначала достаём инфу и обложку с сайта osu! / зеркал и сразу показываем карточку,
+            # затем скачиваем .osz и редактируем подпись той же карточки на рендеринг
+            (lookup, lookup_errors), avatar_path = await asyncio.gather(
+                beatmap_cache.lookup_beatmap(replay_info.beatmap_md5),
+                avatar_task,
+            )
+            if lookup is not None:
+                bm_stats: BeatmapStats | None = None
+                sr_val: float | None = None
+                try:
+                    web_osu_bytes, web_bg_bytes = await beatmap_cache.fetch_web_beatmap_assets(lookup)
+                    if web_osu_bytes is not None:
+                        bm_stats = await asyncio.to_thread(parse_osu_bytes, web_osu_bytes, web_bg_bytes)
+                        if not lookup.artist and bm_stats.artist:
+                            lookup.artist = bm_stats.artist
+                        if not lookup.title and bm_stats.title:
+                            lookup.title = bm_stats.title
+                    elif lookup.title or lookup.artist or lookup.version:
+                        bm_stats = BeatmapStats(
+                            title=lookup.title or f"Beatmapset #{lookup.beatmapset_id}",
+                            artist=lookup.artist or "Unknown Artist",
+                            creator=lookup.creator or "Unknown",
+                            version=lookup.version or "Normal",
+                            cs=lookup.cs if lookup.cs is not None else 4.0,
+                            ar=lookup.ar if lookup.ar is not None else 5.0,
+                            od=lookup.od if lookup.od is not None else 5.0,
+                            hp=lookup.hp if lookup.hp is not None else 5.0,
+                            bpm=lookup.bpm if lookup.bpm is not None else 120.0,
+                            bpm_min=lookup.bpm if lookup.bpm is not None else 120.0,
+                            bpm_max=lookup.bpm if lookup.bpm is not None else 120.0,
+                            length_sec=lookup.length_sec if lookup.length_sec is not None else 0.0,
+                            object_count=lookup.object_count,
+                            beatmap_id=lookup.beatmap_id,
+                            beatmapset_id=lookup.beatmapset_id,
+                            bg_bytes=web_bg_bytes,
+                            osu_bytes=None,
+                        )
+
+                    if bm_stats is not None:
+                        if bm_stats.osu_bytes is not None:
+                            sr_val = await calculate_star_rating(
+                                osu_exe=osu_exe,
+                                osu_bytes=bm_stats.osu_bytes,
+                                mode=replay_info.mode,
+                                mods_bitmask=replay_info.mods,
+                                job_id=job.job_id,
+                            )
+                        elif replay_info.mods == 0 and lookup.difficulty_rating:
+                            sr_val = lookup.difficulty_rating
+                except Exception as exc:
+                    logging.warning("Ошибка получения веб-данных карты для карточки: %s", exc)
+
+                download_status_line = "Скачиваю карту с зеркал..."
+
+                if bm_stats is not None:
+                    card_sent = await send_card_as_status(
+                        bm_stats,
+                        sr_val,
+                        download_status_line,
+                        beatmap_id=lookup.beatmap_id,
+                        beatmapset_id=lookup.beatmapset_id,
+                    )
+                if not card_sent:
+                    await update_status(download_status_line)
+
+                cache_result = await beatmap_cache.ensure_beatmap(
+                    replay_info.beatmap_md5,
+                    pre_lookup=lookup,
+                )
+            else:
+                cache_result = CacheResult(
+                    osz_path=None,
+                    error="Карта не найдена на зеркалах (" + "; ".join(lookup_errors) + ")",
+                )
+
         est_duration = (replay_info.duration_sec + 11.0) if replay_info.duration_sec else None
-        target_vbitrate = calc_target_video_bitrate_kbps(est_duration, target_mb=TARGET_ENCODE_MB)
+        target_abitrate = AUDIO_BITRATE_KBPS
+        target_vbitrate = calc_target_video_bitrate_kbps(est_duration, target_mb=TARGET_ENCODE_MB, audio_kbps=target_abitrate)
+        render_w, render_h = OFFLINE_WIDTH, OFFLINE_HEIGHT
 
         osu_args = [
             str(osu_exe),
@@ -1896,8 +2116,6 @@ async def process_render_job(job: RenderJob):
             f"--auto-ignore-beatmap-colours={1 if render_cfg.ignore_beatmap_colours else 0}",
             f"--auto-ignore-beatmap-hitsounds={1 if render_cfg.ignore_beatmap_hitsounds else 0}",
         ]
-        if RENDER_AUDIO_DEVICE:
-            osu_args.append(f"--auto-audio-device={RENDER_AUDIO_DEVICE}")
         if cache_result.osz_path is not None:
             osu_args.append(f"--auto-beatmap={cache_result.osz_path}")
         if avatar_path is not None:
@@ -1906,12 +2124,36 @@ async def process_render_job(job: RenderJob):
                 osu_args.append(f"--auto-avatar-user={replay_info.player_name}")
 
         if cache_result.osz_path is not None:
-            source_info = "из кэша" if cache_result.from_cache else f"с {cache_result.mirror}"
             map_label = cache_result.display_name or cache_result.osz_path.stem
-            await update_status(
-                f"Карта «{map_label}» готова ({source_info}), скин: {active_skin.display_name}.\n"
-                "Запускаю ускоренный оффлайн-движок..."
-            )
+            render_status_line = "Идёт рендеринг..."
+
+            # Если карточка ещё не была показана на веб-этапе — строим её из скачанного .osz
+            if not card_sent:
+                try:
+                    bm_stats = await asyncio.to_thread(
+                        extract_beatmap_stats_from_osz,
+                        cache_result.osz_path,
+                        replay_info.beatmap_md5,
+                    )
+                    if bm_stats is not None:
+                        sr_val = await calculate_star_rating(
+                            osu_exe=osu_exe,
+                            osu_bytes=bm_stats.osu_bytes,
+                            mode=replay_info.mode,
+                            mods_bitmask=replay_info.mods,
+                            job_id=job.job_id,
+                        )
+                        card_sent = await send_card_as_status(
+                            bm_stats,
+                            sr_val,
+                            render_status_line,
+                            beatmapset_id=cache_result.beatmapset_id,
+                        )
+                except Exception as exc:
+                    logging.warning("Не удалось создать/отправить карточку из .osz: %s", exc)
+
+            # Редактируем подпись карточки (или текстового статуса) на «Идёт рендеринг...»
+            await update_status(render_status_line)
             if job.detailed_logs:
                 append_event_log(
                     f"RENDER_START | {format_user_label(message)} | {job.filename} | map={map_label} | skin={active_skin.display_name}"
@@ -1923,9 +2165,7 @@ async def process_render_job(job: RenderJob):
                 "рендерит реплей ⚡",
             )
         else:
-            await update_status(
-                f"Не удалось скачать карту с зеркал — пробую локальную копию (скин: {active_skin.display_name})..."
-            )
+            await update_status("Не удалось скачать карту с зеркал")
             if job.detailed_logs:
                 append_event_log(
                     f"RENDER_START | {format_user_label(message)} | {job.filename} | map=local | skin={active_skin.display_name}"
@@ -1937,52 +2177,24 @@ async def process_render_job(job: RenderJob):
                 "рендерит реплей ⚡",
             )
 
-        ok = False
-        err_msg: str | None = None
-        used_mode = "offline"
-
-        if USE_OFFLINE_ENGINE:
-            ok, err_msg = await _run_offline_render(
-                osu_args=osu_args,
-                video_path=video_path,
-                error_flag=error_flag,
-                started_flag=started_flag,
-                vbitrate_kbps=target_vbitrate,
-                update_status=update_status,
-            )
-
-            # Если ошибка не фатальная (не отсутствие карты) — откатываемся на проверенный 1x реалтайм
-            if not ok and err_msg and not err_msg.startswith("FATAL:"):
-                logging.warning("Offline render failed (%s), falling back to 1x realtime render", err_msg)
-                started_flag.unlink(missing_ok=True)
-                error_flag.unlink(missing_ok=True)
-                video_path.unlink(missing_ok=True)
-                used_mode = "realtime"
-                await update_status("Оффлайн-режим не сработал — переключаюсь на резервный 1x-рендер...")
-                ok, err_msg = await _run_realtime_fallback_render(
-                    osu_args=osu_args,
-                    video_path=video_path,
-                    error_flag=error_flag,
-                    started_flag=started_flag,
-                    vbitrate_kbps=target_vbitrate,
-                    update_status=update_status,
-                )
-        else:
-            used_mode = "realtime"
-            ok, err_msg = await _run_realtime_fallback_render(
-                osu_args=osu_args,
-                video_path=video_path,
-                error_flag=error_flag,
-                started_flag=started_flag,
-                vbitrate_kbps=target_vbitrate,
-                update_status=update_status,
-            )
+        ok, err_msg = await _run_offline_render(
+            osu_args=osu_args,
+            video_path=video_path,
+            error_flag=error_flag,
+            vbitrate_kbps=target_vbitrate,
+            abitrate_kbps=target_abitrate,
+            width=render_w,
+            height=render_h,
+        )
 
         if not ok:
             reason = (err_msg or "неизвестная ошибка").removeprefix("FATAL:")
-            if cache_result.osz_path is None and cache_result.error:
-                reason = f"{reason}\nПричина ошибки зеркал: {cache_result.error}"
-            await update_status(f"Не удалось отрендерить реплей: {reason}")
+            if cache_result.osz_path is None:
+                await update_status("Не удалось скачать карту с зеркал")
+                if cache_result.error:
+                    reason = f"{reason} | {cache_result.error}"
+            else:
+                await update_status(f"Не удалось отрендерить реплей: {reason}")
             if job.detailed_logs:
                 append_event_log(f"RENDER_FAIL | {format_user_label(message)} | {job.filename} | {reason}")
             else:
@@ -1992,9 +2204,6 @@ async def process_render_job(job: RenderJob):
 
         size_mb = video_path.stat().st_size / (1024 * 1024)
         if size_mb > TELEGRAM_LIMIT_MB:
-            await update_status(
-                f"Видео получилось {size_mb:.1f} МБ — автоматически сжимаю под лимит Telegram (≤ {TELEGRAM_LIMIT_MB:.0f} МБ)..."
-            )
             compressed = await compress_video_to_limit(video_path, target_mb=43.0)
             size_mb = video_path.stat().st_size / (1024 * 1024)
             if not compressed or size_mb > 49.5:
@@ -2011,13 +2220,18 @@ async def process_render_job(job: RenderJob):
         render_elapsed = time.monotonic() - t_start
         vid_dur, vid_w, vid_h = await probe_video_metadata(video_path)
         thumb_file = await extract_video_thumbnail(video_path, thumb_path, vid_dur)
-        speed_note = f" ({vid_dur:.0f}с видео за {render_elapsed:.0f}с)" if vid_dur else f" (за {render_elapsed:.0f}с)"
-        mode_tag = "⚡" if used_mode == "offline" else "🎬"
+        speed_note = f" ({vid_dur:.0f}с видео за {render_elapsed:.0f}с, {vid_w}x{vid_h})" if vid_dur else f" (за {render_elapsed:.0f}с, {vid_w}x{vid_h})"
 
-        await update_status(f"Рендер готов ({size_mb:.1f} МБ){speed_note}, отправляю видео...")
+        await update_status("Отправляю видео...")
+        player_line = (
+            f"Рендер игрока: {replay_info.player_name}"
+            if replay_info.player_name
+            else "Рендер готов"
+        )
+        video_caption = f"{player_line}\nСкин: {active_skin.display_name}"
         reply_kwargs = {
             "video": FSInputFile(video_path),
-            "caption": f"{mode_tag} Рендер (osu!lazer): {job.filename}\nСкин: {active_skin.display_name}{speed_note}",
+            "caption": video_caption,
             "supports_streaming": True,
             "width": vid_w,
             "height": vid_h,
@@ -2029,14 +2243,21 @@ async def process_render_job(job: RenderJob):
             reply_kwargs["thumbnail"] = FSInputFile(thumb_file)
 
         await message.reply_video(**reply_kwargs)
-        await status.delete()
+        if status is not None:
+            if status_is_photo:
+                await update_status(None)
+            else:
+                try:
+                    await status.delete()
+                except Exception:
+                    pass
         if job.detailed_logs:
             append_event_log(
-                f"RENDER_DONE | {format_user_label(message)} | {job.filename} | {size_mb:.1f} MB{speed_note} | mode={used_mode}"
+                f"RENDER_DONE | {format_user_label(message)} | {job.filename} | {size_mb:.1f} MB{speed_note}"
             )
         else:
             append_event_log(f"USE | {format_user_label(message)} | рендер завершён")
-        await update_dev_log(f"✅ Готово ({size_mb:.1f} МБ{speed_note}, {used_mode})", "рендер завершён ✅")
+        await update_dev_log(f"✅ Готово ({size_mb:.1f} МБ{speed_note})", "рендер завершён ✅")
 
     except Exception as exc:
         logging.exception("Ошибка при обработке рендера %s", job.job_id)
@@ -2047,7 +2268,7 @@ async def process_render_job(job: RenderJob):
             append_event_log(f"USE | {format_user_label(message)} | ошибка рендера")
         await update_dev_log(f"❌ Исключение: {exc}", "ошибка рендера ❌")
     finally:
-        for temp_file in (replay_path, started_flag, error_flag, video_path, thumb_path):
+        for temp_file in (replay_path, started_flag, error_flag, video_path, thumb_path, card_path):
             temp_file.unlink(missing_ok=True)
 
 
@@ -2066,6 +2287,10 @@ async def render_worker():
 
 
 async def main():
+    global BOT_ID, BOT_USERNAME
+    me = await bot.get_me()
+    BOT_ID = me.id
+    BOT_USERNAME = (me.username or "").lower()
     # Ветка user — команды по умолчанию для всех пользователей
     await bot.set_my_commands(USER_COMMANDS, scope=BotCommandScopeDefault())
     # Ветка dev — расширенный список команд только в личном чате владельца
